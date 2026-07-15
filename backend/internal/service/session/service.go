@@ -599,6 +599,8 @@ func toAPIError(err error) error {
 		return apierr.Invalid("UNKNOWN_HARNESS", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrMissingHarness):
 		return apierr.Invalid("AGENT_REQUIRED", err.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrExternalCommandRequired):
+		return apierr.Invalid("EXTERNAL_COMMAND_REQUIRED", err.Error(), nil)
 	case errors.Is(err, domain.ErrInvalidSessionID):
 		return apierr.Invalid("INVALID_SESSION_ID", err.Error(), nil)
 	case errors.Is(err, ports.ErrExplicitSessionIDWorkerOnly):

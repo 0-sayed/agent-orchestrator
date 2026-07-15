@@ -336,6 +336,7 @@ func (missingAgents) Agent(domain.AgentHarness) (ports.Agent, bool) { return nil
 
 type fakeWorkspace struct {
 	createErr         error
+	createCalls       int
 	destroyErr        error
 	destroyed         int
 	lastCfg           ports.WorkspaceConfig
@@ -364,6 +365,7 @@ func (w *fakeWorkspace) Create(_ context.Context, cfg ports.WorkspaceConfig) (po
 	if w.createErr != nil {
 		return ports.WorkspaceInfo{}, w.createErr
 	}
+	w.createCalls++
 	w.lastCfg = cfg
 	path := w.path
 	if path == "" {
@@ -690,6 +692,28 @@ func TestSpawn_ExplicitHarnessWinsWithoutProjectRoleHarness(t *testing.T) {
 	}
 	if got := st.sessions["mer-1"].Harness; got != domain.HarnessCodex {
 		t.Fatalf("explicit harness = %q, want %q", got, domain.HarnessCodex)
+	}
+}
+
+func TestSpawn_RejectsExplicitExternalWithoutWorkerCommandBeforeCreate(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer"}
+	ws := &fakeWorkspace{}
+	m := New(Deps{
+		Runtime: &fakeRuntime{}, Agents: fakeAgents{}, Workspace: ws, Store: st,
+		Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st},
+		LookPath: func(string) (string, error) { return "/bin/true", nil },
+	})
+
+	_, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessExternal})
+	if !errors.Is(err, ErrExternalCommandRequired) {
+		t.Fatalf("err = %v, want ErrExternalCommandRequired", err)
+	}
+	if len(st.sessions) != 0 {
+		t.Fatalf("external spawn without command created %d session rows", len(st.sessions))
+	}
+	if ws.createCalls != 0 {
+		t.Fatalf("external spawn without command created %d workspaces", ws.createCalls)
 	}
 }
 

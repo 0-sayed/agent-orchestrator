@@ -724,6 +724,7 @@ func TestToAPIErrorMapsWorkspaceBranchSentinels(t *testing.T) {
 		{"runtime prerequisite missing", fmt.Errorf("spawn: %w: tmux required on macOS/Linux but not in PATH", ports.ErrRuntimePrerequisite), apierr.KindInvalid, "RUNTIME_PREREQUISITE_MISSING"},
 		{"unknown harness", fmt.Errorf("spawn: %w: %q", sessionmanager.ErrUnknownHarness, "bogus"), apierr.KindInvalid, "UNKNOWN_HARNESS"},
 		{"missing harness", fmt.Errorf("spawn: %w: configure project worker.agent or pass --harness", sessionmanager.ErrMissingHarness), apierr.KindInvalid, "AGENT_REQUIRED"},
+		{"external command required", fmt.Errorf("spawn: %w: configure project worker.agentConfig.command", sessionmanager.ErrExternalCommandRequired), apierr.KindInvalid, "EXTERNAL_COMMAND_REQUIRED"},
 		{"invalid session id", fmt.Errorf("spawn: %w", domain.ErrInvalidSessionID), apierr.KindInvalid, "INVALID_SESSION_ID"},
 		{"explicit id on orchestrator", fmt.Errorf("spawn: %w", ports.ErrExplicitSessionIDWorkerOnly), apierr.KindInvalid, "SESSION_ID_WORKER_ONLY"},
 		{"duplicate session id", fmt.Errorf("spawn: create: %w", ports.ErrSessionIDAlreadyExists), apierr.KindConflict, "SESSION_ID_ALREADY_EXISTS"},
