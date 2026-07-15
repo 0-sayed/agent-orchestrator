@@ -25,7 +25,11 @@ const noSignalGrace = 90 * time.Second
 // parent is still open are exempt from the aggregation since they cannot merge
 // until the parent does. Merged/closed PRs only matter once no open PR remains.
 func deriveStatus(rec domain.SessionRecord, prs []domain.PRFacts, now time.Time, signalCapable bool) domain.SessionStatus {
+	open := openPRs(prs)
 	if rec.IsTerminated {
+		if len(open) > 0 {
+			return aggregatePRStatus(open)
+		}
 		if anyMerged(prs) {
 			return domain.StatusMerged
 		}
@@ -36,7 +40,6 @@ func deriveStatus(rec domain.SessionRecord, prs []domain.PRFacts, now time.Time,
 		return domain.StatusNeedsInput
 	}
 
-	open := openPRs(prs)
 	if len(open) > 0 {
 		return aggregatePRStatus(open)
 	}

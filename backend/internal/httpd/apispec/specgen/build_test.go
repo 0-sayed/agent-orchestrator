@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec/specgen"
 )
@@ -37,4 +39,32 @@ func TestBuild_Deterministic(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Fatal("Build() is not deterministic across calls")
 	}
+}
+
+func TestBuild_SpawnSessionHarnessIncludesExternal(t *testing.T) {
+	generated, err := specgen.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]struct {
+					Enum []string `yaml:"enum"`
+				} `yaml:"properties"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(generated, &doc); err != nil {
+		t.Fatalf("parse generated OpenAPI: %v", err)
+	}
+
+	harnessEnum := doc.Components.Schemas["SpawnSessionRequest"].Properties["harness"].Enum
+	for _, harness := range harnessEnum {
+		if harness == "external" {
+			return
+		}
+	}
+	t.Fatalf("SpawnSessionRequest harness enum = %v, want external", harnessEnum)
 }

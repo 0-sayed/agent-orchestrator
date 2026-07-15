@@ -7,29 +7,58 @@ import (
 	"fmt"
 	"time"
 
+	moderncsqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
 // ---- sessions ----
 
-// CreateSession assigns the per-project identity ("{project}-{num}") and inserts
-// the record, returning it with ID populated. The next-num read and the insert
-// run on the writer connection under writeMu, so two concurrent creates in the
-// same project can't collide on num.
+// CreateSession reserves an explicit ID when present or assigns the generated
+// per-project identity ("{project}-{num}"). ID reservation and num allocation
+// occur in one serialized transaction.
 func (s *Store) CreateSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	num, err := s.qw.NextSessionNum(ctx, rec.ProjectID)
+	explicitID := rec.ID != ""
+	err := s.inTx(ctx, "create session", func(q *gen.Queries) error {
+		num, err := q.NextSessionNum(ctx, rec.ProjectID)
+		if err != nil {
+			return fmt.Errorf("next session num for %s: %w", rec.ProjectID, err)
+		}
+		for {
+			if !explicitID {
+				rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", rec.ProjectID, num))
+			}
+			if err := q.InsertSession(ctx, recordToInsert(rec, num)); err != nil {
+				if !isSQLiteSessionIDConflict(err) {
+					return fmt.Errorf("insert session %s: %w", rec.ID, err)
+				}
+				if explicitID {
+					return fmt.Errorf("%w: %s", ports.ErrSessionIDAlreadyExists, rec.ID)
+				}
+				num++
+				continue
+			}
+			return nil
+		}
+	})
 	if err != nil {
-		return domain.SessionRecord{}, fmt.Errorf("next session num for %s: %w", rec.ProjectID, err)
-	}
-	rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", rec.ProjectID, num))
-	if err := s.qw.InsertSession(ctx, recordToInsert(rec, num)); err != nil {
-		return domain.SessionRecord{}, fmt.Errorf("insert session %s: %w", rec.ID, err)
+		return domain.SessionRecord{}, err
 	}
 	return rec, nil
+}
+
+func isSQLiteSessionIDConflict(err error) bool {
+	var sqliteErr *moderncsqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	return sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY || sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE
 }
 
 // UpdateSession writes the full mutable state of an existing session. The

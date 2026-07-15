@@ -149,6 +149,7 @@ ao project set-config <id> [flags]
 | `--session-prefix string` | Displayed session-id prefix | - |
 | `--symlink stringArray` | Repo-relative path to symlink into workspaces (repeatable) | - |
 | `--worker-agent string` | Harness override for worker sessions | - |
+| `--worker-command stringArray` | External worker command argv element (repeatable, in order) | - |
 
 **Examples:**
 

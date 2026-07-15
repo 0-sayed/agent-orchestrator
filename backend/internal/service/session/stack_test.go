@@ -88,6 +88,16 @@ func TestDeriveStatusMergedParentOpenChildStaysOnChild(t *testing.T) {
 	}
 }
 
+func TestDeriveStatusTerminatedSessionWithMergedAndOpenPRStaysOnOpenPR(t *testing.T) {
+	prs := []domain.PRFacts{
+		{URL: "merged", Merged: true},
+		{URL: "open", CI: domain.CIFailing},
+	}
+	if got := deriveStatus(statusRec(domain.ActivityExited, true), prs, statusNow, true); got != domain.StatusCIFailed {
+		t.Fatalf("got %q want ci_failed", got)
+	}
+}
+
 func TestDeriveStatusAllMergedReportsMerged(t *testing.T) {
 	prs := []domain.PRFacts{
 		{URL: "a", Merged: true},

@@ -58,11 +58,57 @@ func TestMigrateAllowsEveryShippedHarness(t *testing.T) {
 		domain.HarnessVibe,
 		domain.HarnessPi,
 		domain.HarnessAutohand,
+		domain.HarnessExternal,
 	}
 
 	for _, h := range harnesses {
 		if !strings.Contains(schema, "'"+string(h)+"'") {
 			t.Errorf("sessions.harness CHECK is missing harness %q — the migration that widens it silently no-opped; schema:\n%s", h, schema)
 		}
+	}
+}
+
+func TestMigration0024UpgradesExistingSessions(t *testing.T) {
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "ao.db")+pragmas)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	upTo(t, db, 23)
+	if _, err := db.Exec(`
+		INSERT INTO projects (id, path, registered_at)
+		VALUES ('demo', '/tmp/demo', '2026-07-13T00:00:00Z');
+		INSERT INTO sessions (
+			id, project_id, num, issue_id, harness, activity_last_at,
+			created_at, updated_at
+		) VALUES (
+			'demo-1', 'demo', 1, 'T001', 'codex', '2026-07-13T00:00:00Z',
+			'2026-07-13T00:00:00Z', '2026-07-13T00:00:00Z'
+		);`); err != nil {
+		t.Fatalf("seed pre-0024 database: %v", err)
+	}
+
+	upTo(t, db, 24)
+
+	var issueID, harness string
+	if err := db.QueryRow(
+		"SELECT issue_id, harness FROM sessions WHERE id = 'demo-1'",
+	).Scan(&issueID, &harness); err != nil {
+		t.Fatalf("read retained session: %v", err)
+	}
+	if issueID != "T001" || harness != "codex" {
+		t.Fatalf("retained session = (%q, %q), want (T001, codex)", issueID, harness)
+	}
+
+	if _, err := db.Exec(`
+		INSERT INTO sessions (
+			id, project_id, num, issue_id, harness, activity_last_at,
+			created_at, updated_at
+		) VALUES (
+			'demo-2', 'demo', 2, 'T002', 'external', '2026-07-13T00:00:00Z',
+			'2026-07-13T00:00:00Z', '2026-07-13T00:00:00Z'
+		)`); err != nil {
+		t.Fatalf("insert external session after upgrade: %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -52,7 +53,9 @@ func (f *fakeStore) ListWorkspaceRepos(_ context.Context, projectID string) ([]d
 }
 func (f *fakeStore) CreateSession(_ context.Context, rec domain.SessionRecord) (domain.SessionRecord, error) {
 	f.num++
-	rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", rec.ProjectID, f.num))
+	if rec.ID == "" {
+		rec.ID = domain.SessionID(fmt.Sprintf("%s-%d", rec.ProjectID, f.num))
+	}
 	f.sessions[rec.ID] = rec
 	return rec, nil
 }
@@ -476,6 +479,27 @@ func testRoleAgents() domain.ProjectConfig {
 		Orchestrator: domain.RoleOverride{Harness: domain.HarnessClaudeCode},
 	}
 }
+
+func TestEffectiveAgentConfigClonesWorkerCommand(t *testing.T) {
+	cfg := domain.ProjectConfig{
+		AgentConfig:  domain.AgentConfig{Command: []string{"ignored-global"}},
+		Worker:       domain.RoleOverride{AgentConfig: domain.AgentConfig{Command: []string{"worker", "--config", "path with spaces.json"}}},
+		Orchestrator: domain.RoleOverride{AgentConfig: domain.AgentConfig{Command: []string{"ignored-orchestrator"}}},
+	}
+
+	got := effectiveAgentConfig(domain.KindWorker, cfg)
+	want := []string{"worker", "--config", "path with spaces.json"}
+	if !reflect.DeepEqual(got.Command, want) {
+		t.Fatalf("worker command = %#v, want %#v", got.Command, want)
+	}
+	got.Command[0] = "mutated"
+	if cfg.Worker.AgentConfig.Command[0] != "worker" {
+		t.Fatalf("effective command aliases project config: %#v", cfg.Worker.AgentConfig.Command)
+	}
+	if got := effectiveAgentConfig(domain.KindOrchestrator, cfg); got.Command != nil {
+		t.Fatalf("orchestrator command = %#v, want nil", got.Command)
+	}
+}
 func seedTerminal(st *fakeStore, id domain.SessionID, meta domain.SessionMetadata) {
 	st.sessions[id] = domain.SessionRecord{ID: id, ProjectID: "mer", Metadata: meta, IsTerminated: true, Activity: domain.Activity{State: domain.ActivityExited}}
 }
@@ -490,7 +514,10 @@ func TestSpawn_ResolvesProjectConfig(t *testing.T) {
 		Env:           map[string]string{"FOO": "bar"},
 		AgentConfig:   domain.AgentConfig{Model: "base-model"},
 		// A worker role override wins over the base agent config for workers.
-		Worker: domain.RoleOverride{Harness: domain.HarnessCodex, AgentConfig: domain.AgentConfig{Model: "worker-model"}},
+		Worker: domain.RoleOverride{Harness: domain.HarnessCodex, AgentConfig: domain.AgentConfig{
+			Model:   "worker-model",
+			Command: []string{"worker", "--config", "spawn.json"},
+		}},
 	}}
 	agent := &recordingAgent{}
 	rt := &fakeRuntime{}
@@ -504,6 +531,9 @@ func TestSpawn_ResolvesProjectConfig(t *testing.T) {
 	}
 	if agent.lastConfig.Model != "worker-model" {
 		t.Fatalf("launch model = %q, want role override worker-model", agent.lastConfig.Model)
+	}
+	if !reflect.DeepEqual(agent.lastConfig.Command, []string{"worker", "--config", "spawn.json"}) {
+		t.Fatalf("launch command config = %#v", agent.lastConfig.Command)
 	}
 	if rec.Harness != domain.HarnessCodex {
 		t.Fatalf("harness = %q, want codex from role override", rec.Harness)
@@ -583,6 +613,43 @@ func TestSpawn_AssignsIDAndGoesIdle(t *testing.T) {
 	}
 	if st.sessions["mer-1"].Metadata.RuntimeHandleID != "h1" {
 		t.Fatal("handle not folded")
+	}
+}
+
+func TestSpawn_PreservesExplicitWorkerSessionID(t *testing.T) {
+	m, st, rt, _ := newManager()
+	s, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", SessionID: "mer-t017-worker", Kind: domain.KindWorker, Prompt: "do it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ID != "mer-t017-worker" {
+		t.Fatalf("session id = %q, want mer-t017-worker", s.ID)
+	}
+	if _, ok := st.sessions["mer-t017-worker"]; !ok {
+		t.Fatal("explicit session id was not propagated to the store")
+	}
+	if rt.lastCfg.SessionID != "mer-t017-worker" {
+		t.Fatalf("runtime session id = %q, want mer-t017-worker", rt.lastCfg.SessionID)
+	}
+}
+
+func TestSpawn_RejectsInvalidOrNonWorkerExplicitSessionIDBeforeCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  ports.SpawnConfig
+	}{
+		{name: "invalid", cfg: ports.SpawnConfig{ProjectID: "mer", SessionID: "../worker", Kind: domain.KindWorker}},
+		{name: "orchestrator", cfg: ports.SpawnConfig{ProjectID: "mer", SessionID: "mer-orchestrator", Kind: domain.KindOrchestrator}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, _, _ := newManager()
+			if _, err := m.Spawn(ctx, tc.cfg); err == nil {
+				t.Fatal("expected spawn error")
+			}
+			if len(st.sessions) != 0 {
+				t.Fatalf("invalid explicit id created %d session rows", len(st.sessions))
+			}
+		})
 	}
 }
 
@@ -1094,6 +1161,90 @@ func TestKill_TearsDownRuntimeAndWorkspace(t *testing.T) {
 	}
 }
 
+func TestSuspend_StopsRuntimeAndPreservesWorkspaceState(t *testing.T) {
+	m, st, rt, ws := newManager()
+	st.sessions["mer-1"] = mkLive("mer-1")
+	rows := []domain.SessionWorktreeRecord{{
+		SessionID: "mer-1", RepoName: domain.RootWorkspaceRepoName,
+		Branch: "ao/mer-1", WorktreePath: "/ws/mer-1", State: "active",
+	}}
+	st.worktrees["mer-1"] = append([]domain.SessionWorktreeRecord(nil), rows...)
+
+	result, err := m.Suspend(ctx, "mer-1")
+	if err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if !result.Suspended || !result.Preserved {
+		t.Fatalf("result = %+v, want suspended and preserved", result)
+	}
+	if rt.destroyed != 1 {
+		t.Fatalf("runtime destroy calls = %d, want 1", rt.destroyed)
+	}
+	if ws.destroyed != 0 || ws.projectDestroyed != 0 || len(ws.calls) != 0 {
+		t.Fatalf("suspend touched workspace: destroyed=%d projectDestroyed=%d calls=%v", ws.destroyed, ws.projectDestroyed, ws.calls)
+	}
+	if !st.sessions["mer-1"].IsTerminated {
+		t.Fatal("session was not marked terminated")
+	}
+	if got := st.worktrees["mer-1"]; !reflect.DeepEqual(got, rows) {
+		t.Fatalf("worktree rows = %+v, want %+v", got, rows)
+	}
+}
+
+func TestSuspend_MissingAndTerminatedAreIdempotent(t *testing.T) {
+	m, st, rt, ws := newManager()
+	st.sessions["mer-old"] = domain.SessionRecord{ID: "mer-old", IsTerminated: true}
+
+	missing, err := m.Suspend(ctx, "missing")
+	if err != nil || missing.Suspended || missing.Preserved {
+		t.Fatalf("missing result=%+v err=%v", missing, err)
+	}
+	already, err := m.Suspend(ctx, "mer-old")
+	if err != nil || already.Suspended || !already.Preserved {
+		t.Fatalf("terminated result=%+v err=%v", already, err)
+	}
+	if rt.destroyed != 0 || ws.destroyed != 0 || ws.projectDestroyed != 0 {
+		t.Fatal("idempotent suspend touched runtime or workspace")
+	}
+}
+
+func TestSuspendThenRestore_RelaunchesFromPreservedWorkspace(t *testing.T) {
+	m, st, rt, ws := newManager()
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1",
+			RuntimeHandleID: "h1", AgentSessionID: "agent-x",
+		},
+		Activity: domain.Activity{State: domain.ActivityActive},
+	}
+	rows := []domain.SessionWorktreeRecord{{
+		SessionID: "mer-1", RepoName: domain.RootWorkspaceRepoName,
+		Branch: "ao/mer-1", WorktreePath: "/ws/mer-1", State: "active",
+	}}
+	st.worktrees["mer-1"] = append([]domain.SessionWorktreeRecord(nil), rows...)
+
+	if _, err := m.Suspend(ctx, "mer-1"); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	restored, err := m.Restore(ctx, "mer-1")
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if restored.IsTerminated || rt.created != 1 {
+		t.Fatalf("restored=%+v runtime creates=%d", restored, rt.created)
+	}
+	if ws.destroyed != 0 || ws.projectDestroyed != 0 {
+		t.Fatal("suspend-to-restore destroyed the preserved workspace")
+	}
+	if ws.lastCfg.Branch != "ao/mer-1" || ws.lastCfg.SessionID != "mer-1" {
+		t.Fatalf("restore config = %+v", ws.lastCfg)
+	}
+	if got := st.worktrees["mer-1"]; !reflect.DeepEqual(got, rows) {
+		t.Fatalf("worktree rows = %+v, want %+v", got, rows)
+	}
+}
+
 // TestKill_TerminatesIncompleteHandle: a session whose runtime handle or
 // workspace path is missing is still terminated — the destroy steps are
 // skipped, but the session moves to terminal state so it can be cleaned up
@@ -1288,6 +1439,27 @@ func TestRestore_ReopensTerminal(t *testing.T) {
 	}
 }
 
+func TestRestore_ReapsLeakedRuntimeBeforeRelaunch(t *testing.T) {
+	m, st, rt, _ := newManager()
+	seedTerminal(st, "mer-1", domain.SessionMetadata{
+		WorkspacePath:   "/ws/mer-1",
+		Branch:          "b",
+		RuntimeHandleID: "stale-runtime",
+		AgentSessionID:  "agent-x",
+	})
+	rt.aliveByHandle = map[string]bool{"stale-runtime": true}
+
+	if _, err := m.Restore(ctx, "mer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if rt.destroyed != 1 || !reflect.DeepEqual(rt.destroyedIDs, []string{"stale-runtime"}) {
+		t.Fatalf("destroyed=%d ids=%v, want stale runtime reaped once", rt.destroyed, rt.destroyedIDs)
+	}
+	if rt.created != 1 {
+		t.Fatalf("runtime creates = %d, want 1", rt.created)
+	}
+}
+
 func TestRestore_WorkspaceProjectRestoresChildrenAndRecordsInventory(t *testing.T) {
 	m, st, rt, ws := newManager()
 	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Kind: domain.ProjectKindWorkspace, Config: testRoleAgents()}
@@ -1325,8 +1497,14 @@ func TestRestore_WorkspaceProjectRestoresChildrenAndRecordsInventory(t *testing.
 
 func TestRestore_AppliesProjectAgentConfig(t *testing.T) {
 	st := newFakeStore()
-	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: domain.ProjectConfig{AgentConfig: domain.AgentConfig{Model: "restore-model"}}}
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: domain.ProjectConfig{
+		AgentConfig: domain.AgentConfig{Model: "restore-model"},
+		Worker:      domain.RoleOverride{AgentConfig: domain.AgentConfig{Command: []string{"worker", "--config", "restore.json"}}},
+	}}
 	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
+	rec := st.sessions["mer-1"]
+	rec.Kind = domain.KindWorker
+	st.sessions["mer-1"] = rec
 	agent := &recordingAgent{}
 	lookPath := func(string) (string, error) { return "/bin/true", nil }
 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: agent}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
@@ -1336,6 +1514,38 @@ func TestRestore_AppliesProjectAgentConfig(t *testing.T) {
 	}
 	if agent.lastConfig.Model != "restore-model" {
 		t.Fatalf("restore config model = %q, want restore-model (config must carry across restore)", agent.lastConfig.Model)
+	}
+	if !reflect.DeepEqual(agent.lastConfig.Command, []string{"worker", "--config", "restore.json"}) {
+		t.Fatalf("restore command config = %#v", agent.lastConfig.Command)
+	}
+}
+
+func TestRestore_RejectsMissingAgentBinaryBeforeRuntimeCreate(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1", Branch: "b", AgentSessionID: "agent-x"})
+	rt := &fakeRuntime{}
+	m := New(Deps{
+		Runtime:   rt,
+		Agents:    fakeAgents{},
+		Workspace: &fakeWorkspace{},
+		Store:     st,
+		Messenger: &fakeMessenger{},
+		Lifecycle: &fakeLCM{store: st},
+		LookPath: func(name string) (string, error) {
+			return "", fmt.Errorf("exec: %q: not found", name)
+		},
+	})
+
+	_, err := m.Restore(ctx, "mer-1")
+	if !errors.Is(err, ports.ErrAgentBinaryNotFound) {
+		t.Fatalf("err = %v, want ports.ErrAgentBinaryNotFound", err)
+	}
+	if rt.created != 0 {
+		t.Fatal("runtime.Create must not run when the restore binary is missing")
+	}
+	if !st.sessions["mer-1"].IsTerminated {
+		t.Fatal("session must remain terminated when restore preflight fails")
 	}
 }
 
@@ -1362,6 +1572,23 @@ func TestCleanup_ReclaimsTerminalWorkspaces(t *testing.T) {
 	}
 	if ws.destroyed != 1 {
 		t.Fatal("live workspace must not be destroyed")
+	}
+}
+
+func TestCleanupSelected_ReclaimsOnlyRequestedTerminalWorkspaces(t *testing.T) {
+	m, st, _, ws := newManager()
+	seedTerminal(st, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws/mer-1"})
+	seedTerminal(st, "mer-2", domain.SessionMetadata{WorkspacePath: "/ws/mer-2"})
+
+	res, err := m.CleanupSelected(ctx, "mer", []domain.SessionID{"mer-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Cleaned) != 1 || res.Cleaned[0] != "mer-1" {
+		t.Fatalf("cleaned = %v, want only mer-1", res.Cleaned)
+	}
+	if ws.destroyed != 1 {
+		t.Fatalf("destroyed = %d, want 1", ws.destroyed)
 	}
 }
 
@@ -1449,6 +1676,30 @@ func TestCleanup_WorkspaceProjectMarksRetryRemoveAfterTeardownFailure(t *testing
 	}
 	if states["api"] != "retry_remove" || states[domain.RootWorkspaceRepoName] != "retry_remove" {
 		t.Fatalf("states = %v, want retry_remove rows", states)
+	}
+}
+
+func TestCleanup_RuntimeTeardownFailurePreservesWorkspace(t *testing.T) {
+	m, st, rt, ws := newManager()
+	rt.destroyErr = errors.New("runtime socket unavailable")
+	seedTerminal(st, "mer-1", domain.SessionMetadata{
+		WorkspacePath:   "/ws/mer-1",
+		Branch:          "ao/mer-1",
+		RuntimeHandleID: "h1",
+	})
+
+	res, err := m.Cleanup(ctx, "mer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Cleaned) != 0 || len(res.Skipped) != 1 {
+		t.Fatalf("cleanup result = %+v, want one skipped session", res)
+	}
+	if res.Skipped[0].Reason != "runtime teardown failed" {
+		t.Fatalf("reason = %q, want sanitized runtime failure", res.Skipped[0].Reason)
+	}
+	if ws.destroyed != 0 || ws.projectDestroyed != 0 {
+		t.Fatalf("workspace teardown ran after runtime failure: destroyed=%d projectDestroyed=%d", ws.destroyed, ws.projectDestroyed)
 	}
 }
 
