@@ -3,6 +3,7 @@
 package gitworktree
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -25,6 +26,8 @@ func atomicReplaceFile(src, dst string) error {
 		uintptr(unsafe.Pointer(dstPtr)),
 		uintptr(movefileReplaceExisting),
 	)
+	runtime.KeepAlive(srcPtr)
+	runtime.KeepAlive(dstPtr)
 	if ret == 0 {
 		return err
 	}
