@@ -50,6 +50,10 @@ func worktreeListPorcelainArgs(repo string) []string {
 	return []string{"-C", repo, "worktree", "list", "--porcelain"}
 }
 
+func gitCommonDirArgs(repo string) []string {
+	return []string{"-C", repo, "rev-parse", "--git-common-dir"}
+}
+
 // addAllTempIndexArgs stages all tracked and non-ignored untracked files into a
 // temp index file without touching the real index or the working tree.
 // GIT_INDEX_FILE must be set in the command's environment before calling.
