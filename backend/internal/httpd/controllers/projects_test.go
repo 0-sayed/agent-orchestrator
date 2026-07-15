@@ -18,6 +18,7 @@ import (
 	"os/exec"
 
 	"path/filepath"
+	"reflect"
 
 	"strings"
 
@@ -376,6 +377,31 @@ func TestProjectsAPI_RejectsUnknownConfigKeys(t *testing.T) {
 	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(otherRepo)+`,"projectId":"rej2","config":{"orchestratorRules":"x"}}`)
 	if status != http.StatusCreated {
 		t.Fatalf("orchestratorRules add config = %d, want 201; body=%s", status, body)
+	}
+}
+
+func TestProjectsAPI_CommandArgvRoundTrip(t *testing.T) {
+	srv := newTestServer(t)
+	repo := gitRepo(t, "external-command")
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(repo)+`,"projectId":"ext"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("seed create = %d, want 201; body=%s", status, body)
+	}
+
+	body, status, _ = doRequest(t, srv, "PUT", "/api/v1/projects/ext/config", `{"config":{"worker":{"agent":"external","agentConfig":{"command":["node","worker.js","argument with spaces"]}}}}`)
+	if status != http.StatusOK {
+		t.Fatalf("set config = %d, want 200; body=%s", status, body)
+	}
+
+	var response struct {
+		Project struct {
+			Config *domain.ProjectConfig `json:"config"`
+		} `json:"project"`
+	}
+	mustJSON(t, body, &response)
+	want := []string{"node", "worker.js", "argument with spaces"}
+	if response.Project.Config == nil || !reflect.DeepEqual(response.Project.Config.Worker.AgentConfig.Command, want) {
+		t.Fatalf("project config = %#v, want command %#v", response.Project.Config, want)
 	}
 }
 

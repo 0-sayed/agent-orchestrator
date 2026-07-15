@@ -290,6 +290,10 @@ describe("toAgentProvider", () => {
 		expect(toAgentProvider("opencode")).toBe("opencode");
 	});
 
+	it("preserves the external provider", () => {
+		expect(toAgentProvider("external")).toBe("external");
+	});
+
 	it("defaults unknown and undefined providers to codex", () => {
 		expect(toAgentProvider("totally-unknown")).toBe("codex");
 		expect(toAgentProvider(undefined)).toBe("codex");
@@ -356,5 +360,16 @@ describe("attentionZone", () => {
 	it("prioritizes merge as the highest-ROI zone", () => {
 		// merge is checked before action/pending so an approved PR always surfaces.
 		expect(attentionZone(sessionWith({ status: "approved" }))).toBe("merge");
+	});
+
+	it("treats exited activity with nonterminal status as action", () => {
+		expect(
+			attentionZone(
+				sessionWith({
+					status: "idle",
+					activity: { state: "exited", lastActivityAt: "2026-01-01T00:00:00Z" },
+				}),
+			),
+		).toBe("action");
 	});
 });

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,11 +27,13 @@ type fakeSessionService struct {
 	sessions        map[domain.SessionID]domain.Session
 	sent            string
 	cleanupProjects []domain.ProjectID
+	cleanupSessions [][]domain.SessionID
 	cleanupResult   []domain.SessionID
 	cleanupSkipped  []sessionsvc.CleanupSkipped
 	spawnErr        error
 	claimErr        error
 	listPRErr       error
+	spawnedConfig   ports.SpawnConfig
 }
 
 func newFakeSessionService() *fakeSessionService {
@@ -57,11 +60,16 @@ func (f *fakeSessionService) List(_ context.Context, filter sessionsvc.ListFilte
 }
 
 func (f *fakeSessionService) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, error) {
+	f.spawnedConfig = cfg
 	if f.spawnErr != nil {
 		return domain.Session{}, f.spawnErr
 	}
 	now := time.Now().UTC()
-	s := domain.Session{SessionRecord: domain.SessionRecord{ID: domain.SessionID(string(cfg.ProjectID) + "-2"), ProjectID: cfg.ProjectID, IssueID: cfg.IssueID, Kind: cfg.Kind, Harness: cfg.Harness, DisplayName: cfg.DisplayName, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}, CreatedAt: now, UpdatedAt: now}, Status: domain.StatusIdle}
+	id := cfg.SessionID
+	if id == "" {
+		id = domain.SessionID(string(cfg.ProjectID) + "-2")
+	}
+	s := domain.Session{SessionRecord: domain.SessionRecord{ID: id, ProjectID: cfg.ProjectID, IssueID: cfg.IssueID, Kind: cfg.Kind, Harness: cfg.Harness, DisplayName: cfg.DisplayName, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}, CreatedAt: now, UpdatedAt: now}, Status: domain.StatusIdle}
 	f.sessions[s.ID] = s
 	return s, nil
 }
@@ -119,6 +127,14 @@ func (f *fakeSessionService) Kill(_ context.Context, id domain.SessionID) (bool,
 	return true, nil
 }
 
+func (f *fakeSessionService) Suspend(_ context.Context, id domain.SessionID) (sessionsvc.SuspendOutcome, error) {
+	s := f.sessions[id]
+	s.IsTerminated = true
+	s.Status = domain.StatusTerminated
+	f.sessions[id] = s
+	return sessionsvc.SuspendOutcome{Suspended: true, Preserved: true}, nil
+}
+
 func (f *fakeSessionService) RollbackSpawn(_ context.Context, id domain.SessionID) (sessionsvc.RollbackOutcome, error) {
 	if _, ok := f.sessions[id]; ok {
 		delete(f.sessions, id)
@@ -134,6 +150,12 @@ func (f *fakeSessionService) Cleanup(_ context.Context, project domain.ProjectID
 		cleaned = []domain.SessionID{"ao-1"}
 	}
 	return sessionsvc.CleanupOutcome{Cleaned: cleaned, Skipped: f.cleanupSkipped}, nil
+}
+
+func (f *fakeSessionService) CleanupSelected(_ context.Context, project domain.ProjectID, ids []domain.SessionID) (sessionsvc.CleanupOutcome, error) {
+	f.cleanupProjects = append(f.cleanupProjects, project)
+	f.cleanupSessions = append(f.cleanupSessions, append([]domain.SessionID(nil), ids...))
+	return sessionsvc.CleanupOutcome{Cleaned: append([]domain.SessionID(nil), ids...), Skipped: []sessionsvc.CleanupSkipped{}}, nil
 }
 
 func (f *fakeSessionService) Rename(_ context.Context, id domain.SessionID, displayName string) error {
@@ -255,15 +277,15 @@ func TestSessionsAPI_ListSpawnGetAndActions(t *testing.T) {
 	if list.Sessions[0].Branch != "qa/modal-worker" {
 		t.Fatalf("branch = %q, want qa/modal-worker", list.Sessions[0].Branch)
 	}
+	if list.Sessions[0].WorkspacePath != "/tmp/private-worktree" {
+		t.Fatalf("workspacePath = %q, want persisted workspace path", list.Sessions[0].WorkspacePath)
+	}
 	var rawList struct {
 		Sessions []map[string]any `json:"sessions"`
 	}
 	mustJSON(t, body, &rawList)
 	if _, ok := rawList.Sessions[0]["metadata"]; ok {
 		t.Fatalf("list leaked metadata: %s", body)
-	}
-	if _, ok := rawList.Sessions[0]["workspacePath"]; ok {
-		t.Fatalf("list leaked workspacePath: %s", body)
 	}
 	if _, ok := rawList.Sessions[0]["prompt"]; ok {
 		t.Fatalf("list leaked prompt: %s", body)
@@ -305,6 +327,20 @@ func TestSessionsAPI_ListSpawnGetAndActions(t *testing.T) {
 	mustJSON(t, body, &killed)
 	if killed.SessionID != "ao-2" || !killed.Freed {
 		t.Fatalf("kill response = %#v", killed)
+	}
+
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/sessions/ao-2/suspend", "")
+	if status != http.StatusOK {
+		t.Fatalf("suspend = %d, want 200; body=%s", status, body)
+	}
+	var suspended struct {
+		SessionID string `json:"sessionId"`
+		Suspended bool   `json:"suspended"`
+		Preserved bool   `json:"preserved"`
+	}
+	mustJSON(t, body, &suspended)
+	if suspended.SessionID != "ao-2" || !suspended.Suspended || !suspended.Preserved {
+		t.Fatalf("suspend response = %#v", suspended)
 	}
 
 	body, status, _ = doRequest(t, srv, "POST", "/api/v1/sessions/ao-2/restore", "")
@@ -694,6 +730,29 @@ func TestSessionsAPI_SpawnRejectsOverlongDisplayName(t *testing.T) {
 	assertErrorCode(t, body, status, http.StatusBadRequest, "DISPLAY_NAME_TOO_LONG")
 }
 
+func TestSessionsAPI_SpawnPropagatesExplicitWorkerSessionID(t *testing.T) {
+	svc := newFakeSessionService()
+	srv := newSessionTestServer(t, svc)
+
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", `{"projectId":"ao","kind":"worker","harness":"codex","sessionId":"ao-t017-worker"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("POST session = %d, want 201; body=%s", status, body)
+	}
+	if svc.spawnedConfig.SessionID != "ao-t017-worker" {
+		t.Fatalf("spawn sessionId = %q, want ao-t017-worker", svc.spawnedConfig.SessionID)
+	}
+}
+
+func TestSessionsAPI_SpawnRejectsInvalidOrNonWorkerExplicitSessionID(t *testing.T) {
+	srv := newSessionTestServer(t, newFakeSessionService())
+
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions", `{"projectId":"ao","kind":"worker","harness":"codex","sessionId":"../worker"}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_SESSION_ID")
+
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/sessions", `{"projectId":"ao","kind":"orchestrator","harness":"codex","sessionId":"ao-orchestrator"}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "SESSION_ID_WORKER_ONLY")
+}
+
 func TestSessionsAPI_RenameNotFound(t *testing.T) {
 	srv := newSessionTestServer(t, newFakeSessionService())
 
@@ -798,6 +857,19 @@ func TestSessionsAPI_CleanupWithProjectFilter(t *testing.T) {
 	}
 }
 
+func TestSessionsAPI_CleanupSelectedSessions(t *testing.T) {
+	svc := newFakeSessionService()
+	srv := newSessionTestServer(t, svc)
+
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/cleanup?project=ao&session=ao-1&session=ao-3", "")
+	if status != http.StatusOK {
+		t.Fatalf("cleanup = %d, want 200; body=%s", status, body)
+	}
+	if len(svc.cleanupSessions) != 1 || !reflect.DeepEqual(svc.cleanupSessions[0], []domain.SessionID{"ao-1", "ao-3"}) {
+		t.Fatalf("cleanupSessions = %#v", svc.cleanupSessions)
+	}
+}
+
 func TestSessionsAPI_CleanupWithoutProjectFilter(t *testing.T) {
 	svc := newFakeSessionService()
 	svc.cleanupResult = []domain.SessionID{"ao-1", "other-1"}
@@ -827,6 +899,7 @@ type sessionBody struct {
 	Harness          string `json:"harness"`
 	DisplayName      string `json:"displayName"`
 	Branch           string `json:"branch"`
+	WorkspacePath    string `json:"workspacePath"`
 	Status           string `json:"status"`
 	TerminalHandleID string `json:"terminalHandleId"`
 }

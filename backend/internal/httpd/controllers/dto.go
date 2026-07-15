@@ -116,7 +116,8 @@ type ListSessionsQuery struct {
 
 // CleanupSessionsQuery is the query string accepted by POST /api/v1/sessions/cleanup.
 type CleanupSessionsQuery struct {
-	Project string `query:"project,omitempty" description:"Project id filter. When omitted, clean terminated sessions across all projects."`
+	Project string   `query:"project,omitempty" description:"Project id filter. When omitted, clean terminated sessions across all projects."`
+	Session []string `query:"session,omitempty" description:"Exact session ids to clean. Repeat the parameter to select multiple sessions."`
 }
 
 // SessionView is the session wire shape: the domain read model plus the
@@ -126,7 +127,8 @@ type CleanupSessionsQuery struct {
 // fields are json:"-"; these curated fields are what serialize.
 type SessionView struct {
 	domain.Session
-	Branch string `json:"branch,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	WorkspacePath string `json:"workspacePath,omitempty"`
 	// PreviewURL is the browser preview target the desktop app opens for this
 	// session, set via POST /sessions/{sessionId}/preview. Empty (omitted) when
 	// no preview has been requested. Pulled from the json:"-" domain Metadata.
@@ -147,9 +149,10 @@ type ListSessionsResponse struct {
 // SpawnSessionRequest is the body of POST /api/v1/sessions.
 type SpawnSessionRequest struct {
 	ProjectID domain.ProjectID    `json:"projectId"`
+	SessionID domain.SessionID    `json:"sessionId,omitempty" maxLength:"128" pattern:"^[A-Za-z0-9_-]+$"`
 	IssueID   domain.IssueID      `json:"issueId,omitempty"`
 	Kind      domain.SessionKind  `json:"kind,omitempty" enum:"worker,orchestrator"`
-	Harness   domain.AgentHarness `json:"harness,omitempty" enum:"claude-code,codex,aider,opencode,grok,droid,amp,agy,crush,cursor,qwen,copilot,goose,auggie,continue,devin,cline,kimi,kiro,kilocode,vibe,pi,autohand"`
+	Harness   domain.AgentHarness `json:"harness,omitempty" enum:"claude-code,codex,aider,opencode,grok,droid,amp,agy,crush,cursor,qwen,copilot,goose,auggie,continue,devin,cline,kimi,kiro,kilocode,vibe,pi,autohand,external"`
 	Branch    string              `json:"branch,omitempty"`
 	Prompt    string              `json:"prompt,omitempty" maxLength:"4096"`
 	// DisplayName is the sidebar label for the session, capped at 20 characters.
@@ -194,6 +197,14 @@ type RestoreSessionResponse struct {
 	OK        bool             `json:"ok"`
 	SessionID domain.SessionID `json:"sessionId"`
 	Session   SessionView      `json:"session"`
+}
+
+// SuspendSessionResponse is the body of POST /api/v1/sessions/{sessionId}/suspend.
+type SuspendSessionResponse struct {
+	OK        bool             `json:"ok"`
+	SessionID domain.SessionID `json:"sessionId"`
+	Suspended bool             `json:"suspended"`
+	Preserved bool             `json:"preserved"`
 }
 
 // KillSessionResponse is the body of POST /api/v1/sessions/{sessionId}/kill.

@@ -624,6 +624,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a session runtime while preserving its workspace for restore */
+        post: operations["suspendSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/cleanup": {
         parameters: {
             query?: never;
@@ -662,6 +679,7 @@ export interface components {
             projectId?: null | string;
         };
         AgentConfig: {
+            command?: string[];
             model?: string;
             permissions?: string;
         };
@@ -719,6 +737,7 @@ export interface components {
             terminalHandleId?: string;
             /** Format: date-time */
             updatedAt: string;
+            workspacePath?: string;
         };
         DegradedProject: {
             id: string;
@@ -1085,12 +1104,13 @@ export interface components {
             branch?: string;
             displayName?: string;
             /** @enum {string} */
-            harness?: "claude-code" | "codex" | "aider" | "opencode" | "grok" | "droid" | "amp" | "agy" | "crush" | "cursor" | "qwen" | "copilot" | "goose" | "auggie" | "continue" | "devin" | "cline" | "kimi" | "kiro" | "kilocode" | "vibe" | "pi" | "autohand";
+            harness?: "claude-code" | "codex" | "aider" | "opencode" | "grok" | "droid" | "amp" | "agy" | "crush" | "cursor" | "qwen" | "copilot" | "goose" | "auggie" | "continue" | "devin" | "cline" | "kimi" | "kiro" | "kilocode" | "vibe" | "pi" | "autohand" | "external";
             issueId?: string;
             /** @enum {string} */
             kind?: "worker" | "orchestrator";
             projectId: string;
             prompt?: string;
+            sessionId?: string;
         };
         SubmitReviewInput: {
             /** @description Review body recorded by AO. Required for changes_requested. */
@@ -1113,6 +1133,12 @@ export interface components {
             runId: string;
             /** @description Review verdict: approved or changes_requested. */
             verdict: string;
+        };
+        SuspendSessionResponse: {
+            ok: boolean;
+            preserved: boolean;
+            sessionId: string;
+            suspended: boolean;
         };
         TrackerIntakeConfig: {
             assignee?: string;
@@ -3296,11 +3322,45 @@ export interface operations {
             };
         };
     };
+    suspendSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuspendSessionResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     cleanupSessions: {
         parameters: {
             query?: {
                 /** @description Project id filter. When omitted, clean terminated sessions across all projects. */
                 project?: string;
+                /** @description Exact session ids to clean. Repeat the parameter to select multiple sessions. */
+                session?: string[];
             };
             header?: never;
             path?: never;

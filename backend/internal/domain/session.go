@@ -1,6 +1,29 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+)
+
+// MaxSessionIDLength matches AO's existing safe-identifier input limit.
+const MaxSessionIDLength = 128
+
+// ErrInvalidSessionID reports a requested session id outside AO's safe ID
+// alphabet or length limit.
+var ErrInvalidSessionID = errors.New("invalid session id")
+
+var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ValidateSessionID validates an explicitly requested session identity.
+func ValidateSessionID(id SessionID) error {
+	raw := string(id)
+	if raw == "" || len(raw) > MaxSessionIDLength || !sessionIDPattern.MatchString(raw) {
+		return fmt.Errorf("%w %q: must be 1-%d ASCII letters, digits, underscores, or hyphens", ErrInvalidSessionID, id, MaxSessionIDLength)
+	}
+	return nil
+}
 
 // These ID types are distinct string types so they can't be swapped at a call
 // site by accident.

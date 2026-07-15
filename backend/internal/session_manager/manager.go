@@ -38,6 +38,9 @@ var (
 	// ErrMissingHarness means neither the spawn request nor the project's role
 	// config selected an agent. Worker/orchestrator spawns must be explicit.
 	ErrMissingHarness = errors.New("session: agent harness required")
+	// ErrExternalCommandRequired means the external harness was selected but the
+	// effective worker config has no argv to launch.
+	ErrExternalCommandRequired = errors.New("session: external worker command required")
 	// ErrNotResumable means a terminated session cannot be relaunched: its adapter
 	// cannot natively resume it AND it has no prompt to fresh-launch from, and it is
 	// not an orchestrator (orchestrators are promptless by design and relaunch fresh
@@ -115,6 +118,13 @@ type Store interface {
 	// Kill and successful RestoreAll must remove these rows to prevent
 	// resurrecting sessions the user intentionally terminated.
 	DeleteSessionWorktrees(ctx context.Context, id domain.SessionID) error
+}
+
+// SuspendResult reports whether suspend stopped a live runtime and whether an
+// existing session's workspace state was left intact.
+type SuspendResult struct {
+	Suspended bool
+	Preserved bool
 }
 
 // Manager coordinates internal session spawn, restore, kill, and cleanup over
@@ -244,6 +254,14 @@ func New(d Deps) *Manager {
 // materialization fails the still-seed row is deleted outright; a later failure
 // parks the row as terminated and rolls back what was built.
 func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error) {
+	if cfg.SessionID != "" {
+		if err := domain.ValidateSessionID(cfg.SessionID); err != nil {
+			return domain.SessionRecord{}, fmt.Errorf("spawn: %w", err)
+		}
+		if cfg.Kind != domain.KindWorker {
+			return domain.SessionRecord{}, fmt.Errorf("spawn: %w", ports.ErrExplicitSessionIDWorkerOnly)
+		}
+	}
 	project, err := m.loadProject(ctx, cfg.ProjectID)
 	if err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("spawn: %w", err)
@@ -260,6 +278,10 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 	// worktree on a spawn that can never launch.
 	if _, ok := m.agents.Agent(cfg.Harness); !ok {
 		return domain.SessionRecord{}, fmt.Errorf("spawn: %w: %q", ErrUnknownHarness, cfg.Harness)
+	}
+	agentConfig := effectiveAgentConfig(cfg.Kind, project.Config)
+	if cfg.Harness == domain.HarnessExternal && len(agentConfig.Command) == 0 {
+		return domain.SessionRecord{}, fmt.Errorf("spawn: %w: configure project worker.agentConfig.command", ErrExternalCommandRequired)
 	}
 
 	if err := m.validateRuntimePrerequisites(); err != nil {
@@ -309,7 +331,6 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 		m.rollbackSpawnSeedRow(ctx, id)
 		return domain.SessionRecord{}, fmt.Errorf("spawn %s: no agent adapter for harness %q", id, cfg.Harness)
 	}
-	agentConfig := effectiveAgentConfig(cfg.Kind, project.Config)
 	if err := m.prepareWorkspace(ctx, agent, id, ws.Path, systemPrompt, systemPromptFile, agentConfig); err != nil {
 		m.destroySpawnWorkspace(ctx, ws, workspaceProject)
 		m.rollbackSpawnSeedRow(ctx, id)
@@ -490,12 +511,16 @@ func roleConfigName(kind domain.SessionKind) string {
 // project's base agent config; set override fields win.
 func effectiveAgentConfig(kind domain.SessionKind, cfg domain.ProjectConfig) ports.AgentConfig {
 	merged := cfg.AgentConfig
+	merged.Command = nil
 	override := roleOverride(kind, cfg).AgentConfig
 	if override.Model != "" {
 		merged.Model = override.Model
 	}
 	if override.Permissions != "" {
 		merged.Permissions = override.Permissions
+	}
+	if kind == domain.KindWorker && override.Command != nil {
+		merged.Command = append([]string(nil), override.Command...)
 	}
 	return merged
 }
@@ -588,6 +613,33 @@ func (m *Manager) rollbackSpawn(ctx context.Context, id domain.SessionID) (delet
 // RollbackSpawn is the public surface of rollbackSpawn for service-layer callers.
 func (m *Manager) RollbackSpawn(ctx context.Context, id domain.SessionID) (deleted, killed bool, err error) {
 	return m.rollbackSpawn(ctx, id)
+}
+
+// Suspend stops a live session runtime and marks the session terminated while
+// preserving its workspace, branch metadata, and session worktree rows for
+// Restore. Missing and already terminated sessions are benign no-ops.
+func (m *Manager) Suspend(ctx context.Context, id domain.SessionID) (SuspendResult, error) {
+	rec, ok, err := m.store.GetSession(ctx, id)
+	if err != nil {
+		return SuspendResult{}, fmt.Errorf("suspend %s: %w", id, err)
+	}
+	if !ok {
+		return SuspendResult{}, nil
+	}
+	if rec.IsTerminated {
+		return SuspendResult{Preserved: true}, nil
+	}
+
+	handle := runtimeHandle(rec.Metadata)
+	if handle.ID != "" {
+		if err := m.runtime.Destroy(ctx, handle); err != nil {
+			return SuspendResult{}, fmt.Errorf("suspend %s: runtime: %w", id, err)
+		}
+	}
+	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
+		return SuspendResult{}, fmt.Errorf("suspend %s: %w", id, err)
+	}
+	return SuspendResult{Suspended: true, Preserved: true}, nil
 }
 
 // Kill tears down the runtime and workspace, then records terminal intent with
@@ -823,6 +875,12 @@ func (m *Manager) relaunchRestoredSession(ctx context.Context, rec domain.Sessio
 	if err != nil {
 		m.cleanupSystemPromptDir(rec.ID)
 		return domain.SessionRecord{}, fmt.Errorf("restore %s: %w", rec.ID, err)
+	}
+	if err := m.validateAgentBinary(argv); err != nil {
+		return domain.SessionRecord{}, fmt.Errorf("restore %s: %w", rec.ID, err)
+	}
+	if err := m.reconcileReap(ctx, rec); err != nil {
+		return domain.SessionRecord{}, fmt.Errorf("restore %s: stale runtime: %w", rec.ID, err)
 	}
 	handle, err := m.runtime.Create(ctx, ports.RuntimeConfig{
 		SessionID:     rec.ID,
@@ -1685,9 +1743,28 @@ type CleanupResult struct {
 // whose teardown is refused (uncommitted work) is never forced; it is reported
 // in Skipped with the reason so the refusal is visible instead of silent.
 func (m *Manager) Cleanup(ctx context.Context, project domain.ProjectID) (CleanupResult, error) {
+	return m.CleanupSelected(ctx, project, nil)
+}
+
+// CleanupSelected reclaims only the requested terminal sessions. A nil list
+// keeps Cleanup's project-wide behavior; an empty non-nil list cleans nothing.
+func (m *Manager) CleanupSelected(ctx context.Context, project domain.ProjectID, sessionIDs []domain.SessionID) (CleanupResult, error) {
 	recs, err := m.cleanupRecords(ctx, project)
 	if err != nil {
 		return CleanupResult{}, fmt.Errorf("cleanup %s: %w", project, err)
+	}
+	if sessionIDs != nil {
+		selected := make(map[domain.SessionID]struct{}, len(sessionIDs))
+		for _, id := range sessionIDs {
+			selected[id] = struct{}{}
+		}
+		filtered := make([]domain.SessionRecord, 0, len(sessionIDs))
+		for _, rec := range recs {
+			if _, ok := selected[rec.ID]; ok {
+				filtered = append(filtered, rec)
+			}
+		}
+		recs = filtered
 	}
 	result := CleanupResult{Cleaned: make([]domain.SessionID, 0, len(recs)), Skipped: []CleanupSkip{}}
 	for _, rec := range recs {
@@ -1700,7 +1777,11 @@ func (m *Manager) Cleanup(ctx context.Context, project domain.ProjectID) (Cleanu
 			continue
 		}
 		if h := runtimeHandle(rec.Metadata); h.ID != "" {
-			_ = m.runtime.Destroy(ctx, h) // best effort; usually already gone
+			if err := m.runtime.Destroy(ctx, h); err != nil {
+				m.logger.Warn("cleanup: runtime teardown failed", "sessionID", rec.ID, "error", err)
+				result.Skipped = append(result.Skipped, CleanupSkip{SessionID: rec.ID, Reason: "runtime teardown failed"})
+				continue
+			}
 		}
 		if rows, ok, rowErr := m.workspaceProjectRows(ctx, rec); rowErr != nil {
 			m.logger.Warn("cleanup: workspace rows failed", "sessionID", rec.ID, "error", rowErr)
@@ -1751,6 +1832,7 @@ func (m *Manager) cleanupRecords(ctx context.Context, project domain.ProjectID) 
 
 func seedRecord(cfg ports.SpawnConfig, now time.Time) domain.SessionRecord {
 	return domain.SessionRecord{
+		ID:          cfg.SessionID,
 		ProjectID:   cfg.ProjectID,
 		IssueID:     cfg.IssueID,
 		Kind:        cfg.Kind,

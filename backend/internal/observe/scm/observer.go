@@ -194,8 +194,9 @@ type subject struct {
 	hasPR   bool
 }
 
-// sessionRepo pairs a live session with a repo to scan and its branch for
-// per-repo branch-prefix discovery of new (including stacked) pull requests.
+// sessionRepo pairs a session with a repo to observe. Live sessions also use
+// the branch for per-repo discovery of new (including stacked) pull requests;
+// terminated sessions use the repo only to refresh an already tracked open PR.
 // A session is scanned against its push origin plus every other remote in the
 // project checkout, so repo is the repo whose open-PR list is listed while
 // headRepo is the repo the session's head branch actually lives in (the push
@@ -361,7 +362,8 @@ func (o *Observer) Poll(ctx context.Context) error {
 		// changed hashes at their local values until lifecycle succeeds; if the
 		// daemon restarts after a lifecycle failure, the stale hashes force the
 		// same observation to be fetched and delivered again.
-		if o.lifecycle != nil {
+		notifyLifecycle := o.lifecycle != nil && !subj.session.IsTerminated
+		if notifyLifecycle {
 			pendingOpts := opts
 			if prepared.Changed.Metadata {
 				pendingOpts.preserveLocalMetadataHash = true
@@ -379,7 +381,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 			markRepoRefreshFailed(subj.repo)
 			continue
 		}
-		if o.lifecycle != nil {
+		if notifyLifecycle {
 			if err := o.lifecycle.ApplySCMObservation(ctx, subj.session.ID, prepared); err != nil {
 				o.logger.Error("scm observer: lifecycle notification failed", "session", subj.session.ID, "pr", firstNonEmpty(prepared.PR.URL, prepared.PR.HTMLURL, local.URL), "err", err)
 				markRepoRefreshFailed(subj.repo)
@@ -448,10 +450,9 @@ func (o *Observer) checkCredentials(ctx context.Context) (bool, error) {
 }
 
 // discoverSubjects builds the per-PR refresh subjects (one per open tracked PR)
-// and the per-session repo list used for branch-prefix discovery of new PRs. A
-// session may own several PRs, so each open tracked PR becomes its own subject;
-// merged/closed PRs are not re-fetched since lifecycle already saw the terminal
-// transition and the completion rule reads them from the store.
+// and the per-session repo list used for provider guards and live-session PR
+// discovery. Terminated sessions are retained only while they own an open
+// tracked PR, allowing terminal SCM truth to be persisted after the worker exits.
 func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, []sessionRepo, error) {
 	sessions, err := o.store.ListAllSessions(ctx)
 	if err != nil {
@@ -463,11 +464,8 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 	out := map[string]*subject{}
 	var sessionRepos []sessionRepo
 	for _, sess := range sessions {
-		if sess.IsTerminated {
-			continue
-		}
 		branch := strings.TrimSpace(sess.Metadata.Branch)
-		if branch == "" {
+		if branch == "" && !sess.IsTerminated {
 			continue
 		}
 		proj, ok := projects[sess.ProjectID]
@@ -495,9 +493,10 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 			}
 		}
 		repos := make([]ports.SCMRepo, 0, len(scanRepos[sess.ProjectID]))
+		var sessionScanRepos []sessionRepo
 		if origin, ok := originRepos[sess.ProjectID]; ok {
 			for _, repo := range scanRepos[sess.ProjectID] {
-				sessionRepos = append(sessionRepos, sessionRepo{session: sess, repo: repo, headRepo: origin, branch: branch})
+				sessionScanRepos = append(sessionScanRepos, sessionRepo{session: sess, repo: repo, headRepo: origin, branch: branch})
 				repos = append(repos, repo)
 			}
 		}
@@ -506,7 +505,7 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 			return nil, nil, err
 		}
 		for _, child := range childRepos {
-			sessionRepos = append(sessionRepos, child)
+			sessionScanRepos = append(sessionScanRepos, child)
 			repos = append(repos, child.repo)
 		}
 		if len(repos) == 0 {
@@ -517,6 +516,7 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 		if err != nil {
 			return nil, nil, err
 		}
+		hasTrackedPR := false
 		for _, pr := range openTrackedPRs(prs) {
 			prRepo, ok := repoForTrackedPR(pr, repos)
 			if !ok {
@@ -529,6 +529,10 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 				continue
 			}
 			out[key] = &subject{session: sess, repo: prRepo, branch: branch, known: pr, hasPR: true}
+			hasTrackedPR = true
+		}
+		if !sess.IsTerminated || hasTrackedPR {
+			sessionRepos = append(sessionRepos, sessionScanRepos...)
 		}
 	}
 	return out, sessionRepos, nil
@@ -687,6 +691,9 @@ func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRep
 	byRepo := map[string][]sessionRepo{}
 	repos := map[string]ports.SCMRepo{}
 	for _, sr := range sessionRepos {
+		if sr.session.IsTerminated {
+			continue
+		}
 		key := prKey(sr.repo, 0)
 		byRepo[key] = append(byRepo[key], sr)
 		repos[key] = sr.repo

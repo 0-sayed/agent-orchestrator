@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -202,9 +203,11 @@ func TestSessionRenameMissingSessionReturnsNotFound(t *testing.T) {
 // clean-orchestrator ordering without wiring a real session engine.
 type fakeCommander struct {
 	killed          []domain.SessionID
+	suspended       []domain.SessionID
 	retired         []domain.SessionID
 	sent            []domain.SessionID
 	cleanupProjects []domain.ProjectID
+	cleanupSessions [][]domain.SessionID
 	killErr         error
 	retireErr       error
 	sendErr         error
@@ -238,12 +241,32 @@ func (f *fakeCommander) Kill(_ context.Context, id domain.SessionID) (bool, erro
 	f.killed = append(f.killed, id)
 	return true, nil
 }
+func (f *fakeCommander) Suspend(_ context.Context, id domain.SessionID) (sessionmanager.SuspendResult, error) {
+	f.suspended = append(f.suspended, id)
+	return sessionmanager.SuspendResult{Suspended: true, Preserved: true}, nil
+}
 func (f *fakeCommander) RetireForReplacement(_ context.Context, id domain.SessionID) error {
 	if f.retireErr != nil {
 		return f.retireErr
 	}
 	f.retired = append(f.retired, id)
 	return nil
+}
+
+func TestSuspendDelegatesAndPreservesOutcome(t *testing.T) {
+	commander := &fakeCommander{}
+	svc := &Service{manager: commander}
+
+	result, err := svc.Suspend(context.Background(), "mer-1")
+	if err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if !result.Suspended || !result.Preserved {
+		t.Fatalf("result = %+v", result)
+	}
+	if !reflect.DeepEqual(commander.suspended, []domain.SessionID{"mer-1"}) {
+		t.Fatalf("suspended = %v", commander.suspended)
+	}
 }
 func (f *fakeCommander) Send(_ context.Context, id domain.SessionID, _ string) error {
 	if f.sendErr != nil {
@@ -262,6 +285,14 @@ func (f *fakeCommander) Cleanup(_ context.Context, project domain.ProjectID) (se
 		Skipped: []sessionmanager.CleanupSkip{{SessionID: "mer-2", Reason: "workspace has uncommitted changes"}},
 	}, nil
 }
+func (f *fakeCommander) CleanupSelected(_ context.Context, project domain.ProjectID, ids []domain.SessionID) (sessionmanager.CleanupResult, error) {
+	f.cleanupProjects = append(f.cleanupProjects, project)
+	f.cleanupSessions = append(f.cleanupSessions, append([]domain.SessionID(nil), ids...))
+	if f.cleanupErr != nil {
+		return sessionmanager.CleanupResult{}, f.cleanupErr
+	}
+	return sessionmanager.CleanupResult{Cleaned: append([]domain.SessionID(nil), ids...), Skipped: []sessionmanager.CleanupSkip{}}, nil
+}
 func (f *fakeCommander) RollbackSpawn(context.Context, domain.SessionID) (bool, bool, error) {
 	return false, false, nil
 }
@@ -279,6 +310,21 @@ func TestCleanupMapsManagerResult(t *testing.T) {
 	}
 	if len(out.Skipped) != 1 || out.Skipped[0].SessionID != "mer-2" || out.Skipped[0].Reason != "workspace has uncommitted changes" {
 		t.Fatalf("skipped = %#v", out.Skipped)
+	}
+}
+
+func TestCleanupSelectedForwardsExactSessionIDs(t *testing.T) {
+	commander := &fakeCommander{}
+	svc := &Service{manager: commander}
+	out, err := svc.CleanupSelected(context.Background(), "mer", []domain.SessionID{"mer-1"})
+	if err != nil {
+		t.Fatalf("CleanupSelected: %v", err)
+	}
+	if !reflect.DeepEqual(out.Cleaned, []domain.SessionID{"mer-1"}) {
+		t.Fatalf("cleaned = %#v", out.Cleaned)
+	}
+	if !reflect.DeepEqual(commander.cleanupSessions, [][]domain.SessionID{{"mer-1"}}) {
+		t.Fatalf("cleanup sessions = %#v", commander.cleanupSessions)
 	}
 }
 
@@ -678,6 +724,10 @@ func TestToAPIErrorMapsWorkspaceBranchSentinels(t *testing.T) {
 		{"runtime prerequisite missing", fmt.Errorf("spawn: %w: tmux required on macOS/Linux but not in PATH", ports.ErrRuntimePrerequisite), apierr.KindInvalid, "RUNTIME_PREREQUISITE_MISSING"},
 		{"unknown harness", fmt.Errorf("spawn: %w: %q", sessionmanager.ErrUnknownHarness, "bogus"), apierr.KindInvalid, "UNKNOWN_HARNESS"},
 		{"missing harness", fmt.Errorf("spawn: %w: configure project worker.agent or pass --harness", sessionmanager.ErrMissingHarness), apierr.KindInvalid, "AGENT_REQUIRED"},
+		{"external command required", fmt.Errorf("spawn: %w: configure project worker.agentConfig.command", sessionmanager.ErrExternalCommandRequired), apierr.KindInvalid, "EXTERNAL_COMMAND_REQUIRED"},
+		{"invalid session id", fmt.Errorf("spawn: %w", domain.ErrInvalidSessionID), apierr.KindInvalid, "INVALID_SESSION_ID"},
+		{"explicit id on orchestrator", fmt.Errorf("spawn: %w", ports.ErrExplicitSessionIDWorkerOnly), apierr.KindInvalid, "SESSION_ID_WORKER_ONLY"},
+		{"duplicate session id", fmt.Errorf("spawn: create: %w", ports.ErrSessionIDAlreadyExists), apierr.KindConflict, "SESSION_ID_ALREADY_EXISTS"},
 		{"awaiting decision", fmt.Errorf("send mer-1: %w", sessionmanager.ErrAwaitingDecision), apierr.KindConflict, "SESSION_AWAITING_DECISION"},
 	}
 	for _, tc := range cases {

@@ -9,8 +9,18 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/hookutil"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
+
+func TestExternalHarnessIsRegistered(t *testing.T) {
+	for _, item := range Harnessed() {
+		if item.Harness == domain.AgentHarness("external") {
+			return
+		}
+	}
+	t.Fatal("external harness is not registered")
+}
 
 // TestGetAgentHooksFootprintIsGitignored enforces a contract every shipped
 // (and future) adapter must hold: any file GetAgentHooks writes into a session
@@ -58,6 +68,7 @@ func TestGetAgentHooksFootprintIsGitignored(t *testing.T) {
 func TestEveryHarnessReportsAuthStatus(t *testing.T) {
 	authCheckerExempt := map[string]string{
 		"continue": "Continue auth probes require sending a model prompt, so catalog refresh must not run them",
+		"external": "External command readiness and auth are project-specific",
 	}
 	for _, ha := range Harnessed() {
 		if reason, exempt := authCheckerExempt[string(ha.Harness)]; exempt {

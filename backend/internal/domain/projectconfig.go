@@ -123,6 +123,9 @@ func (c ProjectConfig) Validate() error {
 	if err := c.AgentConfig.Validate(); err != nil {
 		return err
 	}
+	if c.AgentConfig.Command != nil {
+		return fmt.Errorf("agentConfig.command: only worker.agentConfig.command is supported")
+	}
 	if err := validateNameComponent("sessionPrefix", c.SessionPrefix); err != nil {
 		return err
 	}
@@ -133,6 +136,15 @@ func (c ProjectConfig) Validate() error {
 		if err := ro.AgentConfig.Validate(); err != nil {
 			return fmt.Errorf("%s.%w", role, err)
 		}
+		if role != "worker" && ro.AgentConfig.Command != nil {
+			return fmt.Errorf("%s.agentConfig.command: only worker.agentConfig.command is supported", role)
+		}
+	}
+	if c.Worker.Harness == HarnessExternal && c.Worker.AgentConfig.Command == nil {
+		return fmt.Errorf("worker.agentConfig.command: required when worker.agent is %q", HarnessExternal)
+	}
+	if c.Orchestrator.Harness == HarnessExternal {
+		return fmt.Errorf("orchestrator.agent: harness %q is only supported for worker sessions", HarnessExternal)
 	}
 	for _, s := range c.Symlinks {
 		if err := validateRepoRelative(s); err != nil {

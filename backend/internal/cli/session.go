@@ -71,6 +71,12 @@ type killSessionResponse struct {
 	Freed     bool   `json:"freed"`
 }
 
+type suspendSessionResponse struct {
+	SessionID string `json:"sessionId"`
+	Suspended bool   `json:"suspended"`
+	Preserved bool   `json:"preserved"`
+}
+
 type restoreSessionResponse struct {
 	SessionID string     `json:"sessionId"`
 	Session   sessionDTO `json:"session"`
@@ -143,6 +149,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newSessionListCommand(ctx))
 	cmd.AddCommand(newSessionGetCommand(ctx))
 	cmd.AddCommand(newSessionKillCommand(ctx))
+	cmd.AddCommand(newSessionSuspendCommand(ctx))
 	cmd.AddCommand(newSessionRestoreCommand(ctx))
 	cmd.AddCommand(newSessionRenameCommand(ctx))
 	cmd.AddCommand(newSessionCleanupCommand(ctx))
@@ -200,6 +207,24 @@ func newSessionKillCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			return ctx.killSession(cmd.Context(), cmd, id, opts)
+		},
+	}
+	addSessionProjectFlag(cmd.Flags(), &opts.project, "Project id to scope the lookup")
+	return cmd
+}
+
+func newSessionSuspendCommand(ctx *commandContext) *cobra.Command {
+	var opts sessionOptions
+	cmd := &cobra.Command{
+		Use:   "suspend <id>",
+		Short: "Stop a session and preserve its workspace",
+		Args:  oneSessionIDArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := normalizeSessionID(args[0])
+			if err != nil {
+				return err
+			}
+			return ctx.suspendSession(cmd.Context(), cmd, id, opts)
 		},
 	}
 	addSessionProjectFlag(cmd.Flags(), &opts.project, "Project id to scope the lookup")
@@ -445,6 +470,28 @@ func (c *commandContext) killSession(ctx context.Context, cmd *cobra.Command, id
 	// freed=false: the workspace was preserved (e.g. uncommitted changes) — the
 	// session is terminated either way, but the worktree is left for inspection.
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "session %s killed (workspace preserved)\n", res.SessionID)
+	return err
+}
+
+func (c *commandContext) suspendSession(ctx context.Context, cmd *cobra.Command, id string, opts sessionOptions) error {
+	if opts.project != "" {
+		if _, err := c.fetchScopedSession(ctx, id, opts.project); err != nil {
+			return err
+		}
+	}
+	var res suspendSessionResponse
+	if err := c.postJSON(ctx, "sessions/"+url.PathEscape(id)+"/suspend", struct{}{}, &res); err != nil {
+		return err
+	}
+	if res.Suspended && res.Preserved {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "session %s suspended (workspace preserved)\n", res.SessionID)
+		return err
+	}
+	if res.Preserved {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "session %s already suspended (workspace preserved)\n", res.SessionID)
+		return err
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "session %s not found\n", res.SessionID)
 	return err
 }
 

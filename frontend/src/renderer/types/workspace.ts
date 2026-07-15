@@ -80,6 +80,7 @@ export type AgentProvider =
 	| "kilocode"
 	| "vibe"
 	| "pi"
+	| "external"
 	| "autohand";
 
 /** A file in a worker's worktree diff (drives the Git review rail). */
@@ -330,6 +331,9 @@ export const attentionZoneLabel: Record<AttentionZone, string> = {
 };
 
 export function attentionZone(session: WorkspaceSession): AttentionZone {
+	if (session.activity?.state === "exited" && session.status !== "merged" && session.status !== "terminated") {
+		return "action";
+	}
 	switch (session.status) {
 		// Terminal — archive.
 		case "merged":
@@ -436,6 +440,7 @@ export function toAgentProvider(provider?: string): AgentProvider {
 		case "kilocode":
 		case "vibe":
 		case "pi":
+		case "external":
 		case "autohand":
 			return provider;
 		default:

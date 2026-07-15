@@ -1671,6 +1671,33 @@ paths:
       summary: Send a message to a running session's agent
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/suspend:
+    post:
+      operationId: suspendSession
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuspendSessionResponse'
+          description: OK
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Stop a session runtime while preserving its workspace for restore
+      tags:
+      - sessions
   /api/v1/sessions/cleanup:
     post:
       operationId: cleanupSessions
@@ -1683,6 +1710,16 @@ paths:
           description: Project id filter. When omitted, clean terminated sessions
             across all projects.
           type: string
+      - description: Exact session ids to clean. Repeat the parameter to select multiple
+          sessions.
+        in: query
+        name: session
+        schema:
+          description: Exact session ids to clean. Repeat the parameter to select
+            multiple sessions.
+          items:
+            type: string
+          type: array
       responses:
         "200":
           content:
@@ -1746,6 +1783,10 @@ components:
       type: object
     AgentConfig:
       properties:
+        command:
+          items:
+            type: string
+          type: array
         model:
           type: string
         permissions:
@@ -1895,6 +1936,8 @@ components:
           type: string
         updatedAt:
           format: date-time
+          type: string
+        workspacePath:
           type: string
       required:
       - id
@@ -2878,6 +2921,7 @@ components:
           - vibe
           - pi
           - autohand
+          - external
           type: string
         issueId:
           type: string
@@ -2890,6 +2934,10 @@ components:
           type: string
         prompt:
           maxLength: 4096
+          type: string
+        sessionId:
+          maxLength: 128
+          pattern: ^[A-Za-z0-9_-]+$
           type: string
       required:
       - projectId
@@ -2931,6 +2979,22 @@ components:
       required:
       - runId
       - verdict
+      type: object
+    SuspendSessionResponse:
+      properties:
+        ok:
+          type: boolean
+        preserved:
+          type: boolean
+        sessionId:
+          type: string
+        suspended:
+          type: boolean
+      required:
+      - ok
+      - sessionId
+      - suspended
+      - preserved
       type: object
     TrackerIntakeConfig:
       properties:

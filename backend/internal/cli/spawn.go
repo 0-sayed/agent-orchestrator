@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/tmux"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 // maxDisplayNameLen caps the sidebar label set by `--name`. Mirrored by the
@@ -25,6 +26,7 @@ const maxDisplayNameLen = 20
 
 type spawnOptions struct {
 	project        string
+	sessionID      string
 	harness        string
 	branch         string
 	prompt         string
@@ -39,6 +41,7 @@ type spawnOptions struct {
 // POST /api/v1/sessions. The CLI keeps its own copy so it need not import httpd.
 type spawnRequest struct {
 	ProjectID   string `json:"projectId"`
+	SessionID   string `json:"sessionId,omitempty"`
 	IssueID     string `json:"issueId,omitempty"`
 	Harness     string `json:"harness,omitempty"`
 	Branch      string `json:"branch,omitempty"`
@@ -75,6 +78,11 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			if explicitName := strings.TrimSpace(opts.name); utf8.RuneCountInString(explicitName) > maxDisplayNameLen {
 				return usageError{fmt.Errorf("--name must be %d characters or fewer", maxDisplayNameLen)}
 			}
+			if opts.sessionID != "" {
+				if err := domain.ValidateSessionID(domain.SessionID(opts.sessionID)); err != nil {
+					return usageError{err}
+				}
+			}
 
 			project, err := ctx.resolveSpawnProject(cmd.Context(), opts.project)
 			if err != nil {
@@ -89,7 +97,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			opts.harness = harness
 
 			name := resolveSpawnDisplayName(opts.name, opts.prompt)
-			if !opts.skipAgentCheck {
+			if !opts.skipAgentCheck && opts.harness != string(domain.HarnessExternal) {
 				if err := ctx.preflightSpawnAgentAuth(cmd.Context(), cmd, opts.harness); err != nil {
 					return err
 				}
@@ -103,6 +111,7 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 			}
 			req := spawnRequest{
 				ProjectID:   opts.project,
+				SessionID:   opts.sessionID,
 				IssueID:     opts.issue,
 				Harness:     opts.harness,
 				Branch:      opts.branch,
@@ -157,7 +166,8 @@ func newSpawnCommand(ctx *commandContext) *cobra.Command {
 		return pflag.NormalizedName(name)
 	})
 	f.StringVar(&opts.project, "project", "", "Project id to spawn the session in (default: AO_PROJECT_ID or current registered repo)")
-	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, aider, opencode, grok, droid, amp, agy, crush, cursor, qwen, copilot, goose, auggie, continue, devin, cline, kimi, kiro, kilocode, vibe, pi, autohand (default: project worker.agent; required if the project has none)")
+	f.StringVar(&opts.sessionID, "session-id", "", "Explicit worker session id")
+	f.StringVar(&opts.harness, "harness", "", "Agent harness / --agent: claude-code, codex, aider, opencode, grok, droid, amp, agy, crush, cursor, qwen, copilot, goose, auggie, continue, devin, cline, kimi, kiro, kilocode, vibe, pi, autohand, external (default: project worker.agent; required if the project has none)")
 	f.StringVar(&opts.branch, "branch", "", "Branch for the session worktree (default: ao/<session-id>/root)")
 	f.StringVar(&opts.prompt, "prompt", "", "Initial prompt for the agent")
 	f.StringVar(&opts.issue, "issue", "", "Issue id to associate with the session")

@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -88,7 +89,10 @@ func TestProjectConfigRoundTrips(t *testing.T) {
 		AgentRulesFile:    "docs/agent-rules.md",
 		OrchestratorRules: "Keep workers unblocked.",
 		AgentConfig:       domain.AgentConfig{Model: "claude-opus-4-5", Permissions: domain.PermissionModeAcceptEdits},
-		Worker:            domain.RoleOverride{Harness: domain.HarnessCodex},
+		Worker: domain.RoleOverride{
+			Harness:     domain.HarnessExternal,
+			AgentConfig: domain.AgentConfig{Command: []string{"node", "worker.js", "--config", "path with spaces.json"}},
+		},
 	}
 	if err := s.UpsertProject(ctx, domain.ProjectRecord{
 		ID: "cfg", Path: "/tmp/cfg", RegisteredAt: now, Config: cfg,
@@ -149,6 +153,156 @@ func TestSessionCreateAssignsPerProjectID(t *testing.T) {
 	}
 	if all, _ := s.ListAllSessions(ctx); len(all) != 3 {
 		t.Fatalf("list all = %d, want 3", len(all))
+	}
+}
+
+func TestSessionCreateReservesExplicitIDAndKeepsMonotonicProjectOrder(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+
+	explicit := sampleRecord("mer")
+	explicit.ID = "mer-t017-worker"
+	r1, err := s.CreateSession(ctx, explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.ID != "mer-t017-worker" || r2.ID != "mer-2" {
+		t.Fatalf("ids = %q, %q; want mer-t017-worker, mer-2", r1.ID, r2.ID)
+	}
+	rows, err := s.ListSessions(ctx, "mer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ID != r1.ID || rows[1].ID != r2.ID {
+		t.Fatalf("ordered rows = %#v", rows)
+	}
+}
+
+func TestSessionCreateSkipsGeneratedIDOccupiedByExplicitSession(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+
+	explicit := sampleRecord("mer")
+	explicit.ID = "mer-2"
+	if _, err := s.CreateSession(ctx, explicit); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generated.ID != "mer-3" {
+		t.Fatalf("generated id = %q, want mer-3", generated.ID)
+	}
+}
+
+func TestSessionCreateConcurrentlySkipsGeneratedIDOccupiedByExplicitSession(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+
+	explicit := sampleRecord("mer")
+	explicit.ID = "mer-2"
+	if _, err := s.CreateSession(ctx, explicit); err != nil {
+		t.Fatal(err)
+	}
+
+	const attempts = 20
+	start := make(chan struct{})
+	ids := make(chan domain.SessionID, attempts)
+	errs := make(chan error, attempts)
+	var wg sync.WaitGroup
+	for range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec, err := s.CreateSession(ctx, sampleRecord("mer"))
+			if err == nil {
+				ids <- rec.ID
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(ids)
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent create: %v", err)
+		}
+	}
+	seen := map[domain.SessionID]bool{"mer-2": true}
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("duplicate generated id %q", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != attempts+1 {
+		t.Fatalf("unique ids = %d, want %d", len(seen), attempts+1)
+	}
+}
+
+func TestSessionCreateRejectsDuplicateExplicitID(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	rec := sampleRecord("mer")
+	rec.ID = "mer-t017-worker"
+	if _, err := s.CreateSession(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateSession(ctx, rec); !errors.Is(err, ports.ErrSessionIDAlreadyExists) {
+		t.Fatalf("duplicate error = %v, want ErrSessionIDAlreadyExists", err)
+	}
+}
+
+func TestSessionCreateConcurrentlyReservesExplicitIDOnce(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+
+	const attempts = 12
+	start := make(chan struct{})
+	errs := make(chan error, attempts)
+	var wg sync.WaitGroup
+	for range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec := sampleRecord("mer")
+			rec.ID = "mer-t017-worker"
+			_, err := s.CreateSession(ctx, rec)
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	created, duplicates := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			created++
+		case errors.Is(err, ports.ErrSessionIDAlreadyExists):
+			duplicates++
+		default:
+			t.Fatalf("unexpected create error: %v", err)
+		}
+	}
+	if created != 1 || duplicates != attempts-1 {
+		t.Fatalf("created=%d duplicates=%d, want 1 and %d", created, duplicates, attempts-1)
 	}
 }
 

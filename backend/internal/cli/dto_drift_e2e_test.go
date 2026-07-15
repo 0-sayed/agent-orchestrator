@@ -75,6 +75,10 @@ func (f *fakeSessionService) Restore(context.Context, domain.SessionID) (domain.
 	return domain.Session{}, nil
 }
 
+func (f *fakeSessionService) Suspend(context.Context, domain.SessionID) (sessionsvc.SuspendOutcome, error) {
+	return sessionsvc.SuspendOutcome{}, nil
+}
+
 func (f *fakeSessionService) Kill(context.Context, domain.SessionID) (bool, error) {
 	return false, nil
 }
@@ -84,6 +88,10 @@ func (f *fakeSessionService) RollbackSpawn(context.Context, domain.SessionID) (s
 }
 
 func (f *fakeSessionService) Cleanup(context.Context, domain.ProjectID) (sessionsvc.CleanupOutcome, error) {
+	return sessionsvc.CleanupOutcome{}, nil
+}
+
+func (f *fakeSessionService) CleanupSelected(context.Context, domain.ProjectID, []domain.SessionID) (sessionsvc.CleanupOutcome, error) {
 	return sessionsvc.CleanupOutcome{}, nil
 }
 

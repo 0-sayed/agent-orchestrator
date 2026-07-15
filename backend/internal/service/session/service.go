@@ -45,10 +45,12 @@ type ListFilter struct {
 type commander interface {
 	Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error)
 	Restore(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error)
+	Suspend(ctx context.Context, id domain.SessionID) (sessionmanager.SuspendResult, error)
 	Kill(ctx context.Context, id domain.SessionID) (bool, error)
 	RetireForReplacement(ctx context.Context, id domain.SessionID) error
 	Send(ctx context.Context, id domain.SessionID, message string) error
 	Cleanup(ctx context.Context, project domain.ProjectID) (sessionmanager.CleanupResult, error)
+	CleanupSelected(ctx context.Context, project domain.ProjectID, sessionIDs []domain.SessionID) (sessionmanager.CleanupResult, error)
 	RollbackSpawn(ctx context.Context, id domain.SessionID) (deleted, killed bool, err error)
 }
 
@@ -58,6 +60,13 @@ type commander interface {
 type RollbackOutcome struct {
 	Deleted bool `json:"deleted"`
 	Killed  bool `json:"killed"`
+}
+
+// SuspendOutcome reports whether a runtime was stopped and its workspace state
+// was preserved for a later restore.
+type SuspendOutcome struct {
+	Suspended bool `json:"suspended"`
+	Preserved bool `json:"preserved"`
 }
 
 // CleanupOutcome reports what session cleanup reclaimed and what it preserved.
@@ -391,6 +400,15 @@ func (s *Service) Restore(ctx context.Context, id domain.SessionID) (domain.Sess
 	return s.toSession(ctx, rec)
 }
 
+// Suspend stops the runtime while preserving the session workspace for Restore.
+func (s *Service) Suspend(ctx context.Context, id domain.SessionID) (SuspendOutcome, error) {
+	result, err := s.manager.Suspend(ctx, id)
+	if err != nil {
+		return SuspendOutcome{}, toAPIError(err)
+	}
+	return SuspendOutcome{Suspended: result.Suspended, Preserved: result.Preserved}, nil
+}
+
 // Kill delegates terminal intent and teardown to the internal manager.
 func (s *Service) Kill(ctx context.Context, id domain.SessionID) (bool, error) {
 	freed, err := s.manager.Kill(ctx, id)
@@ -451,6 +469,16 @@ func (s *Service) SetPreview(ctx context.Context, id domain.SessionID, previewUR
 // reports both reclaimed and preserved (skipped) workspaces.
 func (s *Service) Cleanup(ctx context.Context, project domain.ProjectID) (CleanupOutcome, error) {
 	res, err := s.manager.Cleanup(ctx, project)
+	return cleanupOutcome(res, err)
+}
+
+// CleanupSelected reclaims only the terminal sessions named by the caller.
+func (s *Service) CleanupSelected(ctx context.Context, project domain.ProjectID, sessionIDs []domain.SessionID) (CleanupOutcome, error) {
+	res, err := s.manager.CleanupSelected(ctx, project, sessionIDs)
+	return cleanupOutcome(res, err)
+}
+
+func cleanupOutcome(res sessionmanager.CleanupResult, err error) (CleanupOutcome, error) {
 	if err != nil {
 		return CleanupOutcome{}, err
 	}
@@ -571,6 +599,14 @@ func toAPIError(err error) error {
 		return apierr.Invalid("UNKNOWN_HARNESS", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrMissingHarness):
 		return apierr.Invalid("AGENT_REQUIRED", err.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrExternalCommandRequired):
+		return apierr.Invalid("EXTERNAL_COMMAND_REQUIRED", err.Error(), nil)
+	case errors.Is(err, domain.ErrInvalidSessionID):
+		return apierr.Invalid("INVALID_SESSION_ID", err.Error(), nil)
+	case errors.Is(err, ports.ErrExplicitSessionIDWorkerOnly):
+		return apierr.Invalid("SESSION_ID_WORKER_ONLY", err.Error(), nil)
+	case errors.Is(err, ports.ErrSessionIDAlreadyExists):
+		return apierr.Conflict("SESSION_ID_ALREADY_EXISTS", "A session with this id already exists", nil)
 	case errors.Is(err, ports.ErrWorkspaceBranchCheckedOutElsewhere):
 		return apierr.Conflict("BRANCH_CHECKED_OUT_ELSEWHERE", err.Error(), nil)
 	case errors.Is(err, ports.ErrWorkspaceBranchNotFetched):

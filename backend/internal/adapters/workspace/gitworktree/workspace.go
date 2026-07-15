@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -27,6 +28,8 @@ const (
 var (
 	ErrUnsafePath = errors.New("gitworktree: unsafe workspace path")
 )
+
+var gitExcludePathLocks sync.Map
 
 // ErrPreservedConflict is an adapter-local alias of ports.ErrPreservedConflict.
 // Tests inside this package use this name; callers outside use ports.ErrPreservedConflict
@@ -136,9 +139,19 @@ func (w *Workspace) Create(ctx context.Context, cfg ports.WorkspaceConfig) (port
 	if info, ok, err := w.existingWorktree(ctx, repo, path, cfg); err != nil {
 		return ports.WorkspaceInfo{}, err
 	} else if ok {
+		if err := w.ensureAOExcluded(ctx, repo); err != nil {
+			return ports.WorkspaceInfo{}, err
+		}
 		return info, nil
 	}
-	if err := w.addWorktree(ctx, repo, path, cfg.Branch, cfg.BaseBranch); err != nil {
+	createdBranch, err := w.addWorktree(ctx, repo, path, cfg.Branch, cfg.BaseBranch)
+	if err != nil {
+		return ports.WorkspaceInfo{}, err
+	}
+	if err := w.ensureAOExcluded(ctx, repo); err != nil {
+		if rollbackErr := w.rollbackCreatedWorktree(ctx, repo, path, cfg.Branch, createdBranch); rollbackErr != nil {
+			return ports.WorkspaceInfo{}, fmt.Errorf("%w (rollback failed: %w)", err, rollbackErr)
+		}
 		return ports.WorkspaceInfo{}, err
 	}
 	return ports.WorkspaceInfo{Path: path, Branch: cfg.Branch, SessionID: cfg.SessionID, ProjectID: cfg.ProjectID}, nil
@@ -198,6 +211,11 @@ func (w *Workspace) CreateWorkspaceProject(ctx context.Context, cfg ports.Worksp
 	branch, err := w.workspaceProjectBranch(ctx, repos, firstNonEmpty(cfg.Branch, defaultSessionBranchName(cfg.SessionID)))
 	if err != nil {
 		return ports.WorkspaceProjectInfo{}, err
+	}
+	for _, repo := range repos {
+		if err := w.ensureAOExcluded(ctx, repo.repoPath); err != nil {
+			return ports.WorkspaceProjectInfo{}, fmt.Errorf("gitworktree: workspace repo %q: %w", repo.name, err)
+		}
 	}
 	created := make([]workspaceProjectRepo, 0, len(repos))
 	out := ports.WorkspaceProjectInfo{Worktrees: make([]ports.WorkspaceRepoInfo, 0, len(repos))}
@@ -566,6 +584,9 @@ func (w *Workspace) Restore(ctx context.Context, cfg ports.WorkspaceConfig) (por
 		if branch == "" {
 			branch = cfg.Branch
 		}
+		if err := w.ensureAOExcluded(ctx, repo); err != nil {
+			return ports.WorkspaceInfo{}, err
+		}
 		return ports.WorkspaceInfo{Path: path, Branch: branch, SessionID: cfg.SessionID, ProjectID: cfg.ProjectID, RepoPath: repo}, nil
 	}
 	if nonEmpty, err := pathExistsNonEmpty(path); err != nil {
@@ -581,7 +602,14 @@ func (w *Workspace) Restore(ctx context.Context, cfg ports.WorkspaceConfig) (por
 	if err := w.validateBranch(ctx, repo, cfg.Branch); err != nil {
 		return ports.WorkspaceInfo{}, err
 	}
-	if err := w.addWorktree(ctx, repo, path, cfg.Branch, cfg.BaseBranch); err != nil {
+	createdBranch, err := w.addWorktree(ctx, repo, path, cfg.Branch, cfg.BaseBranch)
+	if err != nil {
+		return ports.WorkspaceInfo{}, err
+	}
+	if err := w.ensureAOExcluded(ctx, repo); err != nil {
+		if rollbackErr := w.rollbackCreatedWorktree(ctx, repo, path, cfg.Branch, createdBranch); rollbackErr != nil {
+			return ports.WorkspaceInfo{}, fmt.Errorf("%w (rollback failed: %w)", err, rollbackErr)
+		}
 		return ports.WorkspaceInfo{}, err
 	}
 	return ports.WorkspaceInfo{Path: path, Branch: cfg.Branch, SessionID: cfg.SessionID, ProjectID: cfg.ProjectID, RepoPath: repo}, nil
@@ -602,27 +630,27 @@ func (w *Workspace) existingWorktree(ctx context.Context, repo, path string, cfg
 	return ports.WorkspaceInfo{}, false, nil
 }
 
-func (w *Workspace) addWorktree(ctx context.Context, repo, path, branch, baseBranch string) error {
+func (w *Workspace) addWorktree(ctx context.Context, repo, path, branch, baseBranch string) (bool, error) {
 	// Refuse early if the branch is already checked out in another worktree:
 	// `git worktree add` will fail, but its stderr leaks through as an opaque
 	// 500. A typed sentinel lets the HTTP layer surface a 409.
 	records, err := w.listRecords(ctx, repo)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if conflict, ok := findWorktreeByBranch(records, branch); ok && filepath.Clean(conflict.Path) != filepath.Clean(path) {
-		return fmt.Errorf("%w: %q is checked out at %q", ErrBranchCheckedOutElsewhere, branch, conflict.Path)
+		return false, fmt.Errorf("%w: %q is checked out at %q", ErrBranchCheckedOutElsewhere, branch, conflict.Path)
 	}
 
 	localBranch, err := w.refExists(ctx, repo, "refs/heads/"+branch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if localBranch {
 		if _, err := w.run(ctx, w.binary, worktreeAddBranchArgs(repo, path, branch)...); err != nil {
-			return fmt.Errorf("gitworktree: worktree add existing branch %q: %w", branch, err)
+			return false, fmt.Errorf("gitworktree: worktree add existing branch %q: %w", branch, err)
 		}
-		return nil
+		return false, nil
 	}
 
 	// `worktree add -b <branch> <path> <base>` creates a fresh local branch from
@@ -634,20 +662,33 @@ func (w *Workspace) addWorktree(ctx context.Context, repo, path, branch, baseBra
 	baseRef, err := w.resolveBaseRef(ctx, repo, branch, baseBranch)
 	if err != nil {
 		if errors.Is(err, errNoBaseRef) {
-			return fmt.Errorf("%w: %q has no local head, no remote, and no tag — run `git fetch` then retry", ErrBranchNotFetched, branch)
+			return false, fmt.Errorf("%w: %q has no local head, no remote, and no tag — run `git fetch` then retry", ErrBranchNotFetched, branch)
 		}
-		return err
+		return false, err
 	}
 	if _, err := w.run(ctx, w.binary, worktreeAddNewBranchArgs(repo, branch, path, baseRef)...); err != nil {
 		if isMissingRegisteredWorktreeError(err) {
 			if pruneErr := w.pruneWorktrees(ctx, repo); pruneErr != nil {
-				return fmt.Errorf("gitworktree: worktree add branch %q from %q: recover stale registration: %w", branch, baseRef, pruneErr)
+				return false, fmt.Errorf("gitworktree: worktree add branch %q from %q: recover stale registration: %w", branch, baseRef, pruneErr)
 			}
 			if _, retryErr := w.run(ctx, w.binary, worktreeAddNewBranchArgs(repo, branch, path, baseRef)...); retryErr == nil {
-				return nil
+				return true, nil
 			}
 		}
-		return fmt.Errorf("gitworktree: worktree add branch %q from %q: %w", branch, baseRef, err)
+		return false, fmt.Errorf("gitworktree: worktree add branch %q from %q: %w", branch, baseRef, err)
+	}
+	return true, nil
+}
+
+func (w *Workspace) rollbackCreatedWorktree(ctx context.Context, repo, path, branch string, createdBranch bool) error {
+	cleanupCtx := context.WithoutCancel(ctx)
+	if err := w.forceDestroyPath(cleanupCtx, repo, path); err != nil {
+		return err
+	}
+	if createdBranch {
+		if _, err := w.run(cleanupCtx, w.binary, deleteRefArgs(repo, "refs/heads/"+branch)...); err != nil {
+			return fmt.Errorf("gitworktree: delete rolled-back branch %q: %w", branch, err)
+		}
 	}
 	return nil
 }
@@ -854,6 +895,81 @@ func (w *Workspace) listRecords(ctx context.Context, repo string) ([]worktreeRec
 		return nil, fmt.Errorf("gitworktree: parse worktree list: %w", err)
 	}
 	return records, nil
+}
+
+func (w *Workspace) ensureAOExcluded(ctx context.Context, repo string) error {
+	out, err := w.run(ctx, w.binary, gitCommonDirArgs(repo)...)
+	if err != nil {
+		return fmt.Errorf("gitworktree: resolve git common dir: %w", err)
+	}
+	commonDir := strings.TrimSpace(string(out))
+	if commonDir == "" {
+		return errors.New("gitworktree: resolve git common dir: empty path")
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repo, commonDir)
+	}
+	excludePath := filepath.Join(filepath.Clean(commonDir), "info", "exclude")
+	lockValue, _ := gitExcludePathLocks.LoadOrStore(excludePath, &sync.Mutex{})
+	lock, ok := lockValue.(*sync.Mutex)
+	if !ok {
+		return errors.New("gitworktree: shared exclude lock has unexpected type")
+	}
+	lock.Lock()
+	defer lock.Unlock()
+
+	contents, err := os.ReadFile(excludePath)
+	mode := os.FileMode(0o644)
+	if err == nil {
+		info, statErr := os.Stat(excludePath)
+		if statErr != nil {
+			return fmt.Errorf("gitworktree: stat shared exclude: %w", statErr)
+		}
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("gitworktree: read shared exclude: %w", err)
+	}
+	for _, line := range strings.Split(string(contents), "\n") {
+		if strings.TrimSuffix(line, "\r") == ".ao/" {
+			return nil
+		}
+	}
+
+	updated := append([]byte(nil), contents...)
+	if len(updated) > 0 && updated[len(updated)-1] != '\n' {
+		updated = append(updated, '\n')
+	}
+	updated = append(updated, ".ao/\n"...)
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o750); err != nil {
+		return fmt.Errorf("gitworktree: create shared exclude directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(excludePath), ".exclude-ao-*.tmp")
+	if err != nil {
+		return fmt.Errorf("gitworktree: create shared exclude temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("gitworktree: chmod shared exclude temp file: %w", err)
+	}
+	if _, err := tmp.Write(updated); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("gitworktree: write shared exclude temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("gitworktree: sync shared exclude temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("gitworktree: close shared exclude temp file: %w", err)
+	}
+	if err := atomicReplaceFile(tmpName, excludePath); err != nil {
+		return fmt.Errorf("gitworktree: replace shared exclude: %w", err)
+	}
+	return nil
 }
 
 func (w *Workspace) repoPath(project domain.ProjectID) (string, error) {

@@ -280,6 +280,52 @@ func knownPR(num int) domain.PullRequest {
 	return pr
 }
 
+func TestPoll_TerminatedSessionRefreshesTrackedPRWithoutDiscoveryOrLifecycle(t *testing.T) {
+	for _, terminal := range []struct {
+		name   string
+		merged bool
+		closed bool
+	}{
+		{name: "merged", merged: true},
+		{name: "closed", closed: true},
+	} {
+		t.Run(terminal.name, func(t *testing.T) {
+			store := testStoreWithSession()
+			store.sessions[0].IsTerminated = true
+			store.sessions[0].Activity.State = domain.ActivityExited
+			store.prs["p-1"] = []domain.PullRequest{knownPR(1)}
+			observed := testObs(1)
+			observed.PR.Merged = terminal.merged
+			observed.PR.Closed = terminal.closed
+			observed.PR.State = terminal.name
+			provider := &fakeProvider{
+				repoGuards:   map[string]ports.SCMGuardResult{prKey(testRepo, 0): {ETag: "repo2"}},
+				observations: map[string]ports.SCMObservation{prKey(testRepo, 1): observed},
+			}
+			lifecycle := &fakeLifecycle{}
+
+			if err := newTestObserver(store, provider, lifecycle, time.Unix(600, 0).UTC()).Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if provider.listCalls != 0 {
+				t.Fatalf("terminated session triggered branch discovery: ListOpenPRsByRepo calls = %d", provider.listCalls)
+			}
+			if len(provider.fetchBatches) != 1 || len(provider.fetchBatches[0]) != 1 {
+				t.Fatalf("tracked PR refresh batches = %#v, want one PR", provider.fetchBatches)
+			}
+			if len(store.writes) != 1 {
+				t.Fatalf("writes = %d, want one terminal PR persistence", len(store.writes))
+			}
+			if store.writes[0].pr.Merged != terminal.merged || store.writes[0].pr.Closed != terminal.closed {
+				t.Fatalf("persisted terminal facts = merged:%v closed:%v", store.writes[0].pr.Merged, store.writes[0].pr.Closed)
+			}
+			if len(lifecycle.observed) != 0 {
+				t.Fatalf("terminated session triggered %d lifecycle reactions", len(lifecycle.observed))
+			}
+		})
+	}
+}
+
 func TestRepoForTrackedPRMatchesLegacyRepoOnlyRows(t *testing.T) {
 	pr := knownPR(1)
 	pr.Provider = ""
