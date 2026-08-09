@@ -307,6 +307,7 @@ function createWindow(): void {
 			sandbox: true,
 		},
 	});
+	mainWindow.maximize();
 
 	// On Windows the app paints its own title bar (WindowTitlebar), so the native
 	// menu bar is hidden (autoHideMenuBar above). The role-based menu is still
